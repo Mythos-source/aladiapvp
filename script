@@ -1,0 +1,316 @@
+-- Aladia PvP helper (starter)
+-- Put this into your executor. Configure the REMOTE_* variables as needed for your game.
+-- Features:
+--  - Toggleable AutoAttack (attacks nearest enemy)
+--  - AutoEquip (tries to equip preferred tool)
+--  - AutoHeal (uses a heal remote or item if available)
+--  - Simple ESP (BillboardGui with name+health)
+--  - Configurable hotkeys
+
+-- =======================
+-- Configuration (edit)
+-- =======================
+getgenv().AladiaConfig = {
+    AutoAttack = true,
+    AutoAttackDelay = 0.35,     -- seconds between attack requests
+    AutoEquip = true,
+    EquipToolName = "Sword",    -- exact name of tool in Backpack/Character
+    AutoHeal = true,
+    HealThreshold = 0.45,       -- heal when health fraction below this
+    UseHealRemote = true,       -- if game has a server heal remote; otherwise script will attempt to use tool/item
+    REMOTE_ATTACK = "AttackRemote",  -- placeholder: replace with actual RemoteEvent/Function name used to attack
+    REMOTE_HEAL = "HealRemote",      -- placeholder: replace with actual heal remote name
+    ESP_ENABLED = true,
+    HOTKEY_TOGGLE = Enum.KeyCode.F,  -- toggle main loop on/off
+}
+
+local cfg = getgenv().AladiaConfig
+
+-- =======================
+-- Utility shortcuts
+-- =======================
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local localPlr = Players.LocalPlayer
+local mouse = localPlr:GetMouse()
+local rs = RunService
+
+-- safe waiter
+local function waitSafe(t)
+    if type(t) ~= "number" or t <= 0 then return task.wait() end
+    task.wait(t)
+end
+
+-- =======================
+-- Find nearest valid target
+-- =======================
+local function characterAlive(chr)
+    if not chr then return false end
+    local hum = chr:FindFirstChildOfClass("Humanoid")
+    return hum and hum.Health > 0
+end
+
+local function getDistanceToLocal(part)
+    if not part then return math.huge end
+    local root = localPlr.Character and localPlr.Character:FindFirstChild("HumanoidRootPart")
+    if not root then return math.huge end
+    return (root.Position - part.Position).Magnitude
+end
+
+local function isEnemy(player)
+    if not player or player == localPlr then return false end
+    -- default: consider everyone else an enemy. If the game has teams, adapt:
+    if player.Team and localPlr.Team then
+        return player.Team ~= localPlr.Team
+    end
+    return true
+end
+
+local function findNearestEnemy(range)
+    range = range or 1000
+    local nearest, nearestDist = nil, math.huge
+    for _, p in pairs(Players:GetPlayers()) do
+        if isEnemy(p) and p.Character and characterAlive(p.Character) then
+            local hrp = p.Character:FindFirstChild("HumanoidRootPart") or p.Character:FindFirstChild("Torso")
+            if hrp then
+                local d = getDistanceToLocal(hrp)
+                if d < nearestDist and d <= range then
+                    nearestDist = d
+                    nearest = p
+                end
+            end
+        end
+    end
+    return nearest, nearestDist
+end
+
+-- =======================
+-- Remote invocation helpers (safe pcall)
+-- You must set REMOTE_ATTACK and REMOTE_HEAL to match the game's remote names.
+-- If the game uses RemoteFunctions or other custom systems, replace these calls.
+-- =======================
+local function callAttackRemote(targetPlayer)
+    -- Example tries: RemoteEvent in ReplicatedStorage, then FireServer(target)
+    local ok, err = pcall(function()
+        local rs = game:GetService("ReplicatedStorage")
+        local remote = rs:FindFirstChild(cfg.REMOTE_ATTACK) or rs:FindFirstChild(cfg.REMOTE_ATTACK .. "Event")
+        if remote and remote.FireServer then
+            remote:FireServer(targetPlayer.Character and targetPlayer.Character:FindFirstChild("HumanoidRootPart") or targetPlayer)
+            return
+        end
+        -- fallback: try in workspace or other places
+        remote = workspace:FindFirstChild(cfg.REMOTE_ATTACK)
+        if remote and remote.FireServer then
+            remote:FireServer(targetPlayer)
+            return
+        end
+        -- If nothing found, try simulated local attack (swing tool)
+        local char = localPlr.Character
+        if char then
+            local tool = char:FindFirstChildOfClass("Tool")
+            if tool and tool:FindFirstChild("Activate") or tool.Activate then
+                -- some tools react to tool:Activate() client-side
+                if tool.Activate then pcall(function() tool:Activate() end) end
+            end
+        end
+    end)
+    if not ok then
+        warn("Attack remote call failed:", err)
+    end
+end
+
+local function callHealRemote()
+    local ok, err = pcall(function()
+        local rs = game:GetService("ReplicatedStorage")
+        local remote = rs:FindFirstChild(cfg.REMOTE_HEAL) or workspace:FindFirstChild(cfg.REMOTE_HEAL)
+        if remote and remote.FireServer then
+            remote:FireServer()
+            return
+        end
+        -- fallback: try to use a heal tool from backpack
+        local bp = localPlr.Backpack
+        if bp then
+            local healTool = bp:FindFirstChildWhichIsA("Tool") or bp:FindFirstChild(cfg.EquipToolName)
+            if healTool then
+                -- move to character and activate
+                healTool.Parent = localPlr.Character
+                if healTool.Activate then pcall(function() healTool:Activate() end) end
+            end
+        end
+    end)
+    if not ok then
+        warn("Heal remote failed:", err)
+    end
+end
+
+-- =======================
+-- Auto-equip
+-- =======================
+local function tryEquipTool(toolName)
+    local char = localPlr.Character
+    if not char then return end
+    local bp = localPlr.Backpack
+    local tool = (char:FindFirstChild(toolName) or (bp and bp:FindFirstChild(toolName)))
+    if tool and tool.Parent ~= char then
+        tool.Parent = char
+    end
+end
+
+-- =======================
+-- ESP (BillboardGui)
+-- =======================
+local ESP = {}
+ESP.Enabled = cfg.ESP_ENABLED
+
+local function createESPForPlayer(p)
+    if not p or not p.Character then return end
+    if p == localPlr then return end
+    local hrp = p.Character:FindFirstChild("HumanoidRootPart") or p.Character:FindFirstChild("Head")
+    if not hrp then return end
+
+    -- destroy existing
+    if p.Character:FindFirstChild("ALADIA_ESP") then p.Character.ALADIA_ESP:Destroy() end
+
+    local billboard = Instance.new("BillboardGui")
+    billboard.Name = "ALADIA_ESP"
+    billboard.Adornee = hrp
+    billboard.Size = UDim2.new(0, 120, 0, 40)
+    billboard.AlwaysOnTop = true
+    billboard.Parent = p.Character
+
+    local frame = Instance.new("Frame", billboard)
+    frame.Size = UDim2.new(1,0,1,0)
+    frame.BackgroundTransparency = 0.6
+    frame.BorderSizePixel = 0
+
+    local nameLabel = Instance.new("TextLabel", frame)
+    nameLabel.Size = UDim2.new(1,0,0.6,0)
+    nameLabel.BackgroundTransparency = 1
+    nameLabel.Text = p.Name
+    nameLabel.Font = Enum.Font.SourceSansBold
+    nameLabel.TextScaled = true
+
+    local hpLabel = Instance.new("TextLabel", frame)
+    hpLabel.Name = "HP"
+    hpLabel.Size = UDim2.new(1,0,0.4,0)
+    hpLabel.Position = UDim2.new(0,0,0.6,0)
+    hpLabel.BackgroundTransparency = 1
+    hpLabel.Text = ""
+    hpLabel.TextScaled = true
+
+    -- update loop
+    spawn(function()
+        while billboard and billboard.Parent and p.Character and characterAlive(p.Character) and ESP.Enabled do
+            local hum = p.Character:FindFirstChildOfClass("Humanoid")
+            if hum then
+                hpLabel.Text = string.format("HP: %d", math.max(0, math.floor(hum.Health)))
+            end
+            task.wait(0.25)
+        end
+        if billboard and billboard.Parent then
+            p.Character.ALADIA_ESP:Destroy()
+        end
+    end)
+end
+
+local function refreshESP()
+    for _, p in pairs(Players:GetPlayers()) do
+        if p ~= localPlr and p.Character and characterAlive(p.Character) then
+            createESPForPlayer(p)
+        end
+    end
+end
+
+-- hook to player added/char added
+Players.PlayerAdded:Connect(function(p)
+    p.CharacterAdded:Connect(function()
+        if ESP.Enabled then
+            task.wait(0.5)
+            createESPForPlayer(p)
+        end
+    end)
+end)
+for _, p in pairs(Players:GetPlayers()) do
+    if p.Character then
+        p.CharacterAdded:Connect(function()
+            if ESP.Enabled then
+                task.wait(0.5)
+                createESPForPlayer(p)
+            end
+        end)
+    end
+end
+
+-- =======================
+-- Main loop
+-- =======================
+local running = true
+
+-- hotkey to toggle
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed then return end
+    if input.KeyCode == cfg.HOTKEY_TOGGLE then
+        running = not running
+        warn("Aladia script running:", running)
+    end
+end)
+
+spawn(function()
+    while true do
+        if running then
+            -- AutoEquip
+            if cfg.AutoEquip and cfg.EquipToolName then
+                pcall(function() tryEquipTool(cfg.EquipToolName) end)
+            end
+
+            -- AutoHeal
+            if cfg.AutoHeal then
+                local char = localPlr.Character
+                local hum = char and char:FindFirstChildOfClass("Humanoid")
+                if hum then
+                    local fraction = hum.Health / (hum.MaxHealth > 0 and hum.MaxHealth or 1)
+                    if fraction <= cfg.HealThreshold then
+                        pcall(function()
+                            if cfg.UseHealRemote then
+                                callHealRemote()
+                            else
+                                -- attempt to use heal tool
+                                local bp = localPlr.Backpack
+                                if bp then
+                                    local healTool = bp:FindFirstChildWhichIsA("Tool")
+                                    if healTool then
+                                        healTool.Parent = localPlr.Character
+                                        if healTool.Activate then healTool:Activate() end
+                                    end
+                                end
+                            end
+                        end)
+                    end
+                end
+            end
+
+            -- AutoAttack
+            if cfg.AutoAttack then
+                local target = findNearestEnemy(30) -- 30 studs attack range; adjust if needed
+                if target then
+                    pcall(function() callAttackRemote(target) end)
+                end
+            end
+
+            -- ESP refresh
+            if ESP.Enabled then
+                refreshESP()
+            end
+        end
+
+        waitSafe(cfg.AutoAttackDelay or 0.4)
+    end
+end)
+
+-- =======================
+-- Nice cleanup / UI
+-- =======================
+print("Aladia PvP helper loaded. Toggle with key:", tostring(cfg.HOTKEY_TOGGLE))
+print("Config defaults are at getgenv().AladiaConfig")
